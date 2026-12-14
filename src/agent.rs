@@ -78,7 +78,7 @@ fn format_key_type(key: &PublicKey) -> String {
     match key.key_data() {
         KeyData::Ed25519(_) => "ED25519".to_string(),
         KeyData::Rsa(rsa) => {
-            let bits = rsa.n.as_positive_bytes().map(|b| b.len() * 8).unwrap_or(0);
+            let bits = rsa.n().as_bytes().len() * 8;
             format!("RSA-{}", bits)
         }
         KeyData::Ecdsa(ecdsa) => {
@@ -92,16 +92,20 @@ fn format_key_type(key: &PublicKey) -> String {
         KeyData::Dsa(_) => "DSA".to_string(),
         KeyData::SkEd25519(_) => "SK-ED25519".to_string(),
         KeyData::SkEcdsaSha2NistP256(_) => "SK-ECDSA-256".to_string(),
+        KeyData::MlDsa44Ed25519(_) => "MLDSA44-ED25519".to_string(),
+        KeyData::MlDsa87P384(_) => "MLDSA87-P384".to_string(),
         _ => "UNKNOWN".to_string(),
     }
 }
 
+
 /// Extract public key and comment from an Identity
 fn extract_from_identity(identity: &Identity<'_>) -> (PublicKey, String) {
     match identity {
-        Identity::PublicKey(pk) => {
-            let public_key: &PublicKey = pk.as_ref();
-            (public_key.clone(), public_key.comment().to_string())
+       Identity::PublicKey(pk) => {
+            let public_key = pk.as_ref().clone().into_owned();
+            let comment = public_key.comment().to_string();
+            (public_key, comment)
         }
         Identity::Certificate(cert) => {
             let cert_ref = cert.as_ref();
@@ -113,6 +117,7 @@ fn extract_from_identity(identity: &Identity<'_>) -> (PublicKey, String) {
         }
     }
 }
+
 
 /// Connection to the SSH agent
 pub struct AgentConnection {

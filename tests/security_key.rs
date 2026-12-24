@@ -75,10 +75,11 @@ fn run_with_keys(args: &[&str], input: &[u8], keys: &[Vec<u8>], counter: Option<
 }
 
 #[derive(Clone, Copy)]
-enum SecondRequest {
+enum SigningBehavior {
     Stable,
     Different,
     Denied,
+    DenyFirst,
 }
 
 fn serve(
@@ -86,7 +87,7 @@ fn serve(
     input: &[u8],
     keys: &[Vec<u8>],
     counter: Option<u32>,
-    second: Option<SecondRequest>,
+    behavior: Option<SigningBehavior>,
 ) -> Output {
     let mut challenges = Vec::new();
     let dir = tempfile::tempdir().unwrap();
@@ -124,17 +125,22 @@ fn serve(
                     let raw = sk_signature(&data, counter.expect("unexpected SK signing request"));
                     [string(SK), string(&raw[..64]), raw[64..].to_vec()].concat()
                 } else if key == identity_with_seed(ED, 3) {
+                    assert_ne!(
+                        args[0], "remove-key",
+                        "requested signature from removed key"
+                    );
                     let raw = SigningKey::from_bytes(&[3; 32]).sign(&data);
                     [string(ED), string(&raw.to_bytes())].concat()
                 } else {
                     assert_eq!(key, identity(ED));
                     challenges.push(data.clone());
-                    let seed = match (challenges.len(), second) {
-                        (2, Some(SecondRequest::Denied)) => {
+                    let seed = match (challenges.len(), behavior) {
+                        (1, Some(SigningBehavior::DenyFirst))
+                        | (2, Some(SigningBehavior::Denied)) => {
                             stream.write_all(&string(&[5])).unwrap();
                             continue;
                         }
-                        (2, Some(SecondRequest::Different)) => 2,
+                        (2, Some(SigningBehavior::Different)) => 2,
                         _ => 1,
                     };
                     let raw = SigningKey::from_bytes(&[seed; 32]).sign(&data);
@@ -149,7 +155,9 @@ fn serve(
         stream.write_all(&string(&response)).unwrap();
     }
     let output = child.wait_with_output().unwrap();
-    if second.is_some() {
+    if matches!(behavior, Some(SigningBehavior::DenyFirst)) {
+        assert_eq!(challenges.len(), 1);
+    } else if behavior.is_some() {
         assert_eq!(challenges.len(), 2, "{output:?}");
         assert_eq!(challenges[0], challenges[1]);
     }
@@ -262,7 +270,7 @@ fn legacy_security_key_recovery_depends_on_counter() {
 fn verify_new_slots_before_output() {
     let keys = [identity(SK), identity(ED)];
     let encrypt = |second| serve(&["encrypt"], b"test", &keys, None, Some(second));
-    let stable = encrypt(SecondRequest::Stable);
+    let stable = encrypt(SigningBehavior::Stable);
     assert!(stable.status.success(), "{stable:?}");
     assert_eq!(
         run(&["decrypt"], &stable.stdout, true, None).stdout,
@@ -273,7 +281,7 @@ fn verify_new_slots_before_output() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vault");
     std::fs::write(&path, &legacy).unwrap();
-    for second in [SecondRequest::Different, SecondRequest::Denied] {
+    for second in [SigningBehavior::Different, SigningBehavior::Denied] {
         for failed in [
             encrypt(second),
             serve(
@@ -310,7 +318,7 @@ fn bulk_counts_only_verified_slots() {
         &legacy_blob(),
         &keys,
         Some(0),
-        Some(SecondRequest::Different),
+        Some(SigningBehavior::Different),
     );
     assert!(output.status.success(), "{output:?}");
     let log = String::from_utf8_lossy(&output.stderr);
@@ -325,4 +333,52 @@ fn bulk_counts_only_verified_slots() {
         run_with_keys(&["decrypt"], &output.stdout, &keys[2..], None).stdout,
         b"test"
     );
+}
+
+#[test]
+fn remove_key_requires_decryption_with_a_remaining_key() {
+    let keys = [identity_with_seed(ED, 3), identity(ED)];
+    let removed = STANDARD_NO_PAD.encode(Sha256::digest(&keys[0]));
+    let encrypted = run_with_keys(
+        &["encrypt", "-k", &removed, "-k", &fingerprint(ED)],
+        b"test",
+        &keys,
+        None,
+    );
+    assert!(encrypted.status.success(), "{encrypted:?}");
+    let blob = TresorBlob::from_bytes(&encrypted.stdout).unwrap();
+    assert_eq!(blob.slots.len(), 2);
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("secret");
+    let args = ["remove-key", "-i", "-k", &removed, path.to_str().unwrap()];
+    let check_failure = |candidate: &TresorBlob, loaded: &[Vec<u8>], behavior| {
+        let bytes = candidate.to_bytes().unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        let output = serve(&args, b"", loaded, None, behavior);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stderr).contains("no remaining slot"),
+            "{output:?}"
+        );
+        assert!(output.stdout.is_empty());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+    };
+    check_failure(&blob, &keys[..1], None);
+    check_failure(&blob, &keys, Some(SigningBehavior::DenyFirst));
+    let mut bad_slot = blob.clone();
+    *bad_slot.slots[1].encrypted_key.last_mut().unwrap() ^= 1;
+    check_failure(&bad_slot, &keys, None);
+    let mut bad_payload = blob.clone();
+    bad_payload.ciphertext[0] ^= 1;
+    check_failure(&bad_payload, &keys, None);
+
+    std::fs::write(&path, encrypted.stdout).unwrap();
+    let output = run_with_keys(&args, b"", &keys, None);
+    assert!(output.status.success(), "{output:?}");
+    let updated = std::fs::read(&path).unwrap();
+    assert_eq!(TresorBlob::from_bytes(&updated).unwrap().slots.len(), 1);
+    let decrypted = run_with_keys(&["decrypt"], &updated, &keys[1..], None);
+    assert!(decrypted.status.success(), "{decrypted:?}");
+    assert_eq!(decrypted.stdout, b"test");
 }

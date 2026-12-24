@@ -126,6 +126,10 @@ fn create_slot(agent: &mut AgentConnection, key: &AgentKey, master_key: &[u8; 32
 /// The decrypted plaintext data.
 pub fn decrypt(blob: &TresorBlob) -> Result<Vec<u8>> {
     let mut agent = AgentConnection::connect()?;
+    decrypt_with_agent(&mut agent, blob)
+}
+
+fn decrypt_with_agent(agent: &mut AgentConnection, blob: &TresorBlob) -> Result<Vec<u8>> {
     let mut keys = agent.list_keys()?;
 
     // Sort keys so security keys (SK-*) are tried last, as they may require user presence
@@ -141,7 +145,7 @@ pub fn decrypt(blob: &TresorBlob) -> Result<Vec<u8>> {
                 unsupported_slot.get_or_insert_with(|| key.unsupported_type_error());
             }
 
-            match decrypt_with_slot(&mut agent, key, slot, blob) {
+            match decrypt_with_slot(agent, key, slot, blob) {
                 Ok(plaintext) => return Ok(plaintext),
                 Err(_) => continue, // Try next key
             }
@@ -283,35 +287,7 @@ pub fn add_all_keys(blob: &TresorBlob) -> Result<(TresorBlob, usize)> {
 pub fn remove_key(blob: &TresorBlob, fingerprint: &str) -> Result<TresorBlob> {
     let mut agent = AgentConnection::connect()?;
 
-    // First verify we can still decrypt (have access to another key)
-    let keys = agent.list_keys()?;
-
-    // Find the key to remove
     let key_to_remove = agent.find_key(fingerprint)?;
-
-    // Count how many slots we can access after removal
-    let remaining_accessible = keys.iter().any(|k| {
-        k.fingerprint_bytes != key_to_remove.fingerprint_bytes
-            && blob.find_slot(&k.fingerprint_bytes).is_some()
-    });
-
-    if !remaining_accessible && blob.slots.len() > 1 {
-        // We might still be OK if we're removing a slot we don't have access to
-        // Check if we have access to any slot
-        let have_access = keys
-            .iter()
-            .any(|k| blob.find_slot(&k.fingerprint_bytes).is_some());
-        if !have_access {
-            return Err(Error::NoMatchingSlot);
-        }
-    }
-
-    // Cannot remove the last slot
-    if blob.slots.len() == 1 {
-        return Err(Error::InvalidFormat(
-            "cannot remove the last key from tresor".to_string(),
-        ));
-    }
 
     // Remove the slot
     let new_slots: Vec<Slot> = blob
@@ -327,11 +303,25 @@ pub fn remove_key(blob: &TresorBlob, fingerprint: &str) -> Result<TresorBlob> {
         });
     }
 
-    Ok(TresorBlob {
+    if new_slots.is_empty() {
+        return Err(Error::InvalidFormat(
+            "cannot remove the last key from tresor".to_string(),
+        ));
+    }
+
+    let updated = TresorBlob {
         slots: new_slots,
         data_nonce: blob.data_nonce,
         ciphertext: blob.ciphertext.clone(),
-    })
+    };
+
+    // Authenticate the payload using only retained slots, then wipe the plaintext.
+    let _plaintext = Zeroizing::new(decrypt_with_agent(&mut agent, &updated).map_err(|err| {
+        Error::DecryptionFailed(format!(
+            "cannot remove key: no remaining slot could decrypt the tresor: {err}"
+        ))
+    })?);
+    Ok(updated)
 }
 
 /// List slot fingerprints from a tresor

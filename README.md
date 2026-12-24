@@ -2,7 +2,9 @@
 
 Encrypt and decrypt secrets using SSH agent keys.
 
-ssh-tresor derives encryption keys by asking the SSH agent to sign a challenge, then uses the signature as key material for AES-256-GCM encryption. Secrets can only be decrypted when the corresponding SSH key is loaded in an agent.
+ssh-tresor derives encryption keys by asking the SSH agent to sign a challenge, then uses the signature as key material for AES-256-GCM encryption. Treat the signature like a secret. Anyone with the file and the matching signature can recover the data without further agent access. Use a trusted agent and protect access to its socket.
+
+**Independent review pending.** See the [v3 threat model](ssh-vault-spec.md#security-model) and [review status](REVIEW.md).
 
 ## Features
 
@@ -125,7 +127,7 @@ Slots[]:    fingerprint (32) + challenge (32) + nonce (12) + encrypted_key (48)
 Data:       nonce (12) + ciphertext (variable, includes 16-byte auth tag)
 ```
 
-Each slot encrypts the same master key using a different SSH key. The master key encrypts the actual data. Key derivation uses HKDF-SHA256 for improved security.
+Each slot encrypts the same master key using a different SSH key. The master key encrypts the actual data. Removing a slot leaves the master key and encrypted data unchanged. It cannot revoke access through copies of the old file.
 
 ## License
 

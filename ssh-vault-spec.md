@@ -160,19 +160,57 @@ SHA256:def456... RSA-4096 work-laptop
    c. If master key decryption succeeds, decrypt data and return
 4. If no matching slot found, return error
 
-### Security Properties
+### Security model
 
-- **No key material on disk**: Private keys never leave the SSH agent
-- **Deterministic key derivation**: Same challenge + same key = same signature = same AES key. Requires a deterministic signature scheme (Ed25519, RSA); keys without guaranteed repeatability (including SK-Ed25519, ECDSA and DSA) are rejected before a slot is written
-- **Authenticated encryption**: AES-GCM provides confidentiality and integrity
-- **Key binding**: Each slot is bound to a specific SSH key via fingerprint
-- **Master key isolation**: Compromise of one slot key doesn't reveal other slot keys
+The intended use is to keep the payload confidential from someone who obtains
+the file alone and to detect changes to the encrypted data on decryption.
+Treat the file as untrusted. Fingerprints, slot count and payload length are
+public. The format does not establish the author's identity, authenticate the
+recipient list as a whole, or detect rollback to an older file.
+
+Trust the host, client, agent, socket path and any forwarding endpoints.
+Assume unauthorized callers cannot obtain signatures on stored challenges.
+The agent must keep private keys private and return the same signature bytes
+on every use. The client must also keep those bytes confidential. Exclude
+signature responses from logs and traces. Prefer a dedicated key and avoid
+forwarding its agent. Every slot grants access to the entire payload.
+
+Adding or removing slots preserves the master key, data nonce and ciphertext.
+Removal cannot invalidate an earlier copy or erase a reader's knowledge.
+For future data, encrypt afresh with only the intended keys. Rotate any
+underlying credential that a former reader should no longer be able to use.
 
 ### Signature Algorithm Selection
 
-When requesting a signature from the agent:
-- For RSA keys: Use `rsa-sha2-256` signature algorithm
-- For Ed25519 keys: Use default `ssh-ed25519`
+The signed message is exactly the 32 random challenge bytes stored in the
+slot, without framing, prefix, fingerprint or version. The agent request
+identifies the public key separately. With the locked `ssh-agent-client-rs`
+1.1.2 and `ssh-key` 0.6.7, the expected responses for new slots are:
+
+| Key | Request flags | Signature data |
+| --- | --- | --- |
+| Ed25519 | 0 | `ssh-ed25519`, 64 bytes |
+| RSA | 4 (`SSH_AGENT_RSA_SHA2_512`) | `rsa-sha2-512`, RSASSA-PKCS1-v1_5 with SHA-512, big-endian signature normally as wide as the modulus |
+
+[Agent::sign](src/agent.rs) takes the decoded signature's `as_bytes()`
+verbatim, excluding the SSH algorithm name and string lengths. The application
+does not independently verify the response algorithm or normalize leading
+zeros. [RFC 8332 §3](https://www.rfc-editor.org/rfc/rfc8332.html#section-3)
+describes shorter RSA encodings. A change in encoding or signing mode can
+prevent recovery even for the same key. Slots do not store the signing mode.
+Before replacing an agent or client, verify decryption of existing files with
+the replacement while the original setup is still available.
+
+HKDF-SHA256 extracts from those signature bytes with ASCII salt
+`ssh-tresor-v3` and expands with ASCII info `slot-key-derivation` to 32 bytes.
+Neither string includes a terminating NUL. These labels apply only to HKDF.
+
+Both [AES-256-GCM operations](src/crypto.rs) use empty associated data and
+append a 16-byte tag to the ciphertext. Each slot encrypts the 32-byte master
+key under its derived key with its own 12-byte nonce. The payload encrypts
+the original plaintext under the master key with a separate 12-byte nonce.
+The master key, challenges and nonces are independently drawn from the OS
+random source at creation. Header and slot metadata are not passed as AAD.
 
 New slots support only standard Ed25519 and RSA keys. SK-Ed25519 security keys sign an authenticator counter that can change between requests, so signing the same challenge may produce a different slot key. Explicit selection with `encrypt -k` or `add-key -k` rejects unsupported keys, including SK-Ed25519, ECDSA and DSA. Default encryption and `add-key --all` skip them. Both `list-keys` formats mark them with `[unsupported for encryption]`.
 

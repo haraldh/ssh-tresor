@@ -81,6 +81,14 @@ run_test() {
     fi
 }
 
+# Run the copyable guide verbatim against the local build.
+test_recovery_guide() {
+    local script="$TEST_DIR/recovery.sh"
+    awk '/^```bash$/ {inside=1; next} /^```$/ && inside {exit} inside' RECOVERY.md > "$script" || return 1
+    [[ -s "$script" ]] || return 1
+    PATH="$PWD/$(dirname "$BINARY"):$PATH" bash "$script"
+}
+
 # Find the ssh-tresor binary
 find_binary() {
     local binary=""
@@ -605,6 +613,8 @@ main() {
 
     echo "Running tests..."
     echo ""
+
+    run_test "recovery and rotation guide" test_recovery_guide
 
     # Basic tests
     run_test "list-keys shows all test keys" test_list_keys

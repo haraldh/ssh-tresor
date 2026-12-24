@@ -29,6 +29,14 @@ pub enum Error {
     NoKeysAvailable,
 
     #[error(
+        "Unsupported key type {key_type} ({fingerprint})\nHint: Slot keys are derived from signatures, and {key_type} signatures are randomized. Use an Ed25519 or RSA key instead"
+    )]
+    UnsupportedKeyType {
+        fingerprint: String,
+        key_type: String,
+    },
+
+    #[error(
         "No matching slot found\nHint: None of the keys in your SSH agent can decrypt this tresor"
     )]
     NoMatchingSlot,
@@ -60,6 +68,7 @@ impl Error {
             }
             Error::DecryptionFailed(_) => EXIT_DECRYPTION_FAILED,
             Error::EncryptionFailed(_)
+            | Error::UnsupportedKeyType { .. }
             | Error::InvalidFormat(_)
             | Error::Io(_)
             | Error::Base64(_) => EXIT_GENERAL_ERROR,

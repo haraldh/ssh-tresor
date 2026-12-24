@@ -117,21 +117,25 @@ setup() {
     ssh-keygen -t ed25519 -f "$TEST_DIR/key1" -N "" -C "test-key-1" -q
     ssh-keygen -t ed25519 -f "$TEST_DIR/key2" -N "" -C "test-key-2" -q
     ssh-keygen -t ed25519 -f "$TEST_DIR/key3" -N "" -C "test-key-3" -q
+    ssh-keygen -t ecdsa -b 256 -f "$TEST_DIR/ecdsa" -N "" -C "test-key-ecdsa" -q
 
     # Add keys to agent
     log_info "Adding keys to ssh-agent..."
     ssh-add "$TEST_DIR/key1" 2>/dev/null
     ssh-add "$TEST_DIR/key2" 2>/dev/null
     ssh-add "$TEST_DIR/key3" 2>/dev/null
+    ssh-add "$TEST_DIR/ecdsa" 2>/dev/null
 
     # Get fingerprints
     KEY1_FP=$(ssh-keygen -lf "$TEST_DIR/key1.pub" | awk '{print $2}')
     KEY2_FP=$(ssh-keygen -lf "$TEST_DIR/key2.pub" | awk '{print $2}')
     KEY3_FP=$(ssh-keygen -lf "$TEST_DIR/key3.pub" | awk '{print $2}')
+    ECDSA_FP=$(ssh-keygen -lf "$TEST_DIR/ecdsa.pub" | awk '{print $2}')
 
     log_info "Key 1 fingerprint: $KEY1_FP"
     log_info "Key 2 fingerprint: $KEY2_FP"
     log_info "Key 3 fingerprint: $KEY3_FP"
+    log_info "ECDSA key fingerprint: $ECDSA_FP"
 
     # Create test data
     echo "Hello, this is secret data for testing ssh-tresor!" > "$TEST_DIR/plaintext.txt"
@@ -478,6 +482,114 @@ test_empty_file() {
     [[ ! -s "$TEST_DIR/empty_decrypted.txt" ]]
 }
 
+# Add all test keys (ed25519 key1-3 plus the ECDSA key) to the agent
+add_all_test_keys() {
+    ssh-add "$TEST_DIR/key1" 2>/dev/null || true
+    ssh-add "$TEST_DIR/key2" 2>/dev/null || true
+    ssh-add "$TEST_DIR/key3" 2>/dev/null || true
+    ssh-add "$TEST_DIR/ecdsa" 2>/dev/null || true
+}
+
+# Test: ECDSA keys are rejected for explicit encryption
+test_ecdsa_explicit_encrypt_rejected() {
+    add_all_test_keys
+    local stderr_file="$TEST_DIR/ecdsa_encrypt_stderr.txt"
+
+    if echo -n "secret" | "$BINARY" encrypt -k "$ECDSA_FP" > "$TEST_DIR/tresor_ecdsa.bin" 2> "$stderr_file"; then
+        return 1  # Should have failed
+    fi
+
+    # Must name the rejected key type and must not write any tresor data
+    grep -qi "ECDSA" "$stderr_file" && [[ ! -s "$TEST_DIR/tresor_ecdsa.bin" ]]
+}
+
+# Test: ECDSA keys are rejected by add-key
+test_ecdsa_add_key_rejected() {
+    add_all_test_keys
+    local stderr_file="$TEST_DIR/ecdsa_add_key_stderr.txt"
+
+    if "$BINARY" add-key -k "$ECDSA_FP" < "$TEST_DIR/tresor_single.bin" > "$TEST_DIR/tresor_ecdsa_added.bin" 2> "$stderr_file"; then
+        return 1  # Should have failed
+    fi
+
+    grep -qi "ECDSA" "$stderr_file" && [[ ! -s "$TEST_DIR/tresor_ecdsa_added.bin" ]]
+}
+
+# Test: add-key --all skips the ECDSA key
+test_add_key_all_skips_ecdsa() {
+    add_all_test_keys
+    "$BINARY" add-key --all < "$TEST_DIR/tresor_single.bin" > "$TEST_DIR/tresor_all_no_ecdsa.bin" 2>/dev/null
+
+    local output
+    output=$("$BINARY" list-slots < "$TEST_DIR/tresor_all_no_ecdsa.bin")
+
+    [[ "$output" == *"3 key slot"* ]] && [[ "$output" != *"$ECDSA_FP"* ]]
+}
+
+# Test: default encryption skips an ECDSA key that comes first in the agent
+test_default_encrypt_skips_ecdsa() {
+    ssh-add -D 2>/dev/null
+    ssh-add "$TEST_DIR/ecdsa" 2>/dev/null
+    ssh-add "$TEST_DIR/key1" 2>/dev/null
+
+    local result
+    if echo -n "mixed-agent" | "$BINARY" encrypt > "$TEST_DIR/tresor_default_mixed.bin"; then
+        local output decrypted
+        output=$("$BINARY" list-slots < "$TEST_DIR/tresor_default_mixed.bin")
+        decrypted=$("$BINARY" decrypt < "$TEST_DIR/tresor_default_mixed.bin")
+        if [[ "$output" == *"$KEY1_FP"* ]] && [[ "$output" != *"$ECDSA_FP"* ]] && \
+           [[ "$decrypted" == "mixed-agent" ]]; then
+            result=0
+        else
+            result=1
+        fi
+    else
+        result=1
+    fi
+
+    ssh-add -D 2>/dev/null
+    add_all_test_keys
+    return $result
+}
+
+# Test: an agent holding only an ECDSA key fails default encryption
+test_ecdsa_only_agent_rejected() {
+    ssh-add -D 2>/dev/null
+    ssh-add "$TEST_DIR/ecdsa" 2>/dev/null
+
+    local stderr_file="$TEST_DIR/ecdsa_only_stderr.txt"
+    local result
+    if echo -n "secret" | "$BINARY" encrypt > "$TEST_DIR/tresor_ecdsa_only.bin" 2> "$stderr_file"; then
+        result=1  # Should have failed
+    elif grep -qi "ECDSA" "$stderr_file" && [[ ! -s "$TEST_DIR/tresor_ecdsa_only.bin" ]]; then
+        result=0
+    else
+        result=1
+    fi
+
+    ssh-add -D 2>/dev/null
+    add_all_test_keys
+    return $result
+}
+
+# Test: a legacy slot bound to an ECDSA key is diagnosed as unsupported
+test_legacy_ecdsa_slot_diagnostic() {
+    add_all_test_keys
+    "$BINARY" encrypt -k "$KEY1_FP" < "$TEST_DIR/plaintext.txt" > "$TEST_DIR/tresor_legacy.bin"
+
+    # Rewrite the slot fingerprint to the ECDSA key, mimicking a tresor written
+    # by an older version that created slots for ECDSA keys
+    printf '%s=' "${ECDSA_FP#SHA256:}" | base64 -d > "$TEST_DIR/ecdsa_fp.raw"
+    dd if="$TEST_DIR/ecdsa_fp.raw" of="$TEST_DIR/tresor_legacy.bin" bs=1 seek=10 count=32 conv=notrunc 2>/dev/null
+
+    local stderr_file="$TEST_DIR/ecdsa_legacy_stderr.txt"
+    if "$BINARY" decrypt < "$TEST_DIR/tresor_legacy.bin" > /dev/null 2> "$stderr_file"; then
+        return 1  # Should have failed
+    fi
+
+    grep -qi "ECDSA" "$stderr_file" && ! grep -q "No matching slot" "$stderr_file"
+}
+
 # Main test runner
 main() {
     echo "========================================"
@@ -528,6 +640,14 @@ main() {
     run_test "binary data roundtrip" test_binary_data
     run_test "large file (1MB)" test_large_file
     run_test "empty file" test_empty_file
+
+    # ECDSA regression tests (randomized signatures must not create slots)
+    run_test "ECDSA key rejected by encrypt -k" test_ecdsa_explicit_encrypt_rejected
+    run_test "ECDSA key rejected by add-key" test_ecdsa_add_key_rejected
+    run_test "add-key --all skips ECDSA key" test_add_key_all_skips_ecdsa
+    run_test "default encrypt skips ECDSA key" test_default_encrypt_skips_ecdsa
+    run_test "ECDSA-only agent rejected" test_ecdsa_only_agent_rejected
+    run_test "legacy ECDSA slot diagnosed" test_legacy_ecdsa_slot_diagnostic
 
     echo ""
     echo "========================================"

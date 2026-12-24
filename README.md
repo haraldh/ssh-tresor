@@ -11,6 +11,10 @@ ssh-tresor derives encryption keys by asking the SSH agent to sign a challenge, 
 - **Works over SSH** – seamless with agent forwarding (`ssh -A`)
 - **Armored output** – optional base64 format with headers
 
+## Supported keys
+
+Slot keys are derived from SSH agent signatures, so the signature of a challenge must be reproducible at decryption time. Only key types with deterministic signatures work: Ed25519 and RSA. Explicitly selecting an ECDSA key with `-k` is rejected by `encrypt` and `add-key` instead of writing a slot that can never be decrypted; default encryption and `add-key --all` skip ECDSA keys.
+
 ## Installation
 
 ```bash

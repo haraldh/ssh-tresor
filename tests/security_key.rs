@@ -57,6 +57,14 @@ fn sk_signature(data: &[u8], counter: u32) -> Vec<u8> {
 
 // Serve one CLI invocation, with SK first. None forbids any SK signing request.
 fn run(args: &[&str], input: &[u8], mixed: bool, counter: Option<u32>) -> Output {
+    let mut keys = vec![identity(SK)];
+    if mixed {
+        keys.push(identity(ED));
+    }
+    run_with_keys(args, input, &keys, counter)
+}
+
+fn run_with_keys(args: &[&str], input: &[u8], keys: &[Vec<u8>], counter: Option<u32>) -> Output {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("agent");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -74,14 +82,16 @@ fn run(args: &[&str], input: &[u8], mixed: bool, counter: Option<u32>) -> Output
     while let Ok(request) = read_string(&stream) {
         let response = match request[0] {
             11 => {
-                let mut reply = vec![12, 0, 0, 0, if mixed { 2 } else { 1 }];
-                for alg in [SK, ED].into_iter().take(reply[4] as usize) {
-                    reply.extend(string(&identity(alg)));
+                let mut reply = vec![12];
+                reply.extend((keys.len() as u32).to_be_bytes());
+                for key in keys {
+                    reply.extend(string(key));
                     reply.extend(string(b"test"));
                 }
                 reply
             }
             13 => {
+                assert_ne!(args[0], "list-keys", "listing requested a signature");
                 let mut fields = &request[1..];
                 let key = read_string(&mut fields).unwrap();
                 let data = read_string(&mut fields).unwrap();
@@ -105,6 +115,33 @@ fn run(args: &[&str], input: &[u8], mixed: bool, counter: Option<u32>) -> Output
     let output = child.wait_with_output().unwrap();
     assert_eq!(signed, counter.is_some(), "{output:?}");
     output
+}
+
+#[test]
+fn list_keys_marks_only_ecdsa_and_preserves_fingerprints() {
+    let ecdsa = base64::engine::general_purpose::STANDARD
+        .decode("AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHYRidUFVYPSTvLPuS41cOpsNh0v9WZS1UClg32905/ZFzXEtdJFX4A7/MbsBzTQxu4Z8DzVcsnIv8SxrCHEKaE=")
+        .unwrap();
+    let keys = [ecdsa, identity(ED)];
+    for args in [&["list-keys"][..], &["list-keys", "--md5"]] {
+        let output = run_with_keys(args, &[], &keys, None);
+        assert!(output.status.success(), "{output:?}");
+        let [ecdsa, ed] = keys.each_ref().map(|key| {
+            if args.contains(&"--md5") {
+                md5::compute(key)
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(":")
+            } else {
+                format!("SHA256:{}", STANDARD_NO_PAD.encode(Sha256::digest(key)))
+            }
+        });
+        assert_eq!(
+            String::from_utf8(output.stdout).unwrap(),
+            format!("{ecdsa} ECDSA-256 test [unsupported for encryption]\n{ed} ED25519 test\n")
+        );
+    }
 }
 
 #[test]

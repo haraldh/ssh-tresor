@@ -13,7 +13,9 @@ ssh-tresor derives encryption keys by asking the SSH agent to sign a challenge, 
 
 ## Supported keys
 
-Slot keys are derived from SSH agent signatures, so the signature of a challenge must be reproducible at decryption time. Only key types with deterministic signatures work: Ed25519 and RSA. Explicitly selecting an ECDSA key with `-k` is rejected by `encrypt` and `add-key` instead of writing a slot that can never be decrypted; default encryption and `add-key --all` skip ECDSA keys.
+New slots support only standard Ed25519 and RSA keys. SK-Ed25519 security keys sign an authenticator counter that can change between requests, so signing the same challenge may produce a different slot key. Explicit selection with `encrypt -k` or `add-key -k` rejects unsupported keys, including SK-Ed25519, ECDSA and DSA. Default encryption and `add-key --all` skip them. Both `list-keys` formats mark them with `[unsupported for encryption]`.
+
+Decryption and key rotation still try existing SK-Ed25519 slots. If your authenticator reproduces the original signature, use `add-key` to add a supported key and verify that it can decrypt the tresor before removing the old slot.
 
 ## Installation
 
@@ -60,7 +62,7 @@ Or add to your flake:
 # List available keys in agent
 ssh-tresor list-keys
 
-# Encrypt (uses first available key)
+# Encrypt (uses first supported key)
 echo -n "secret" | ssh-tresor encrypt -a > secret.tresor
 
 # Encrypt for multiple keys

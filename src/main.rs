@@ -28,7 +28,7 @@ Examples:
   # List available keys in agent
   ssh-tresor list-keys
 
-  # Encrypt (uses first available key)
+  # Encrypt (uses first supported key)
   echo -n 'secret' | ssh-tresor encrypt -a > secret.tresor
 
   # Encrypt for multiple keys
@@ -404,12 +404,17 @@ fn cmd_list_keys(md5: bool) -> ssh_tresor::Result<()> {
     }
 
     for key in keys {
-        if md5 {
-            let md5_fp = agent::format_md5_fingerprint(&key.public_key);
-            println!("{} {} {}", md5_fp, key.key_type, key.comment);
+        let fingerprint = if md5 {
+            agent::format_md5_fingerprint(&key.public_key)
         } else {
-            println!("{}", key);
-        }
+            key.fingerprint_str.clone()
+        };
+        let marker = if key.has_deterministic_signatures() {
+            ""
+        } else {
+            " [unsupported for encryption]"
+        };
+        println!("{} {} {}{}", fingerprint, key.key_type, key.comment, marker);
     }
 
     Ok(())

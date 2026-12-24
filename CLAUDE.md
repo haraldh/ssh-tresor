@@ -20,7 +20,9 @@ ssh-tresor encrypts secrets using SSH agent keys. It derives AES-256 keys by hav
 
 **Multi-key support (LUKS-style slots):** A tresor can have multiple key slots. Each slot encrypts the same master key using a different SSH key. The master key encrypts the actual data.
 
-**Key type restriction:** Slot keys are re-derived from a fresh signature at decrypt time, so only deterministic signature schemes work: Ed25519 and RSA. ECDSA (and DSA) keys are rejected with `UnsupportedKeyType` at slot creation, explicit key selection, and in default key selection; `add-key --all` skips them.
+New slots support only standard Ed25519 and RSA keys. SK-Ed25519 security keys sign an authenticator counter that can change between requests, so signing the same challenge may produce a different slot key. Explicit selection with `encrypt -k` or `add-key -k` rejects unsupported keys, including SK-Ed25519, ECDSA and DSA. Default encryption and `add-key --all` skip them. Both `list-keys` formats mark them with `[unsupported for encryption]`.
+
+Decryption and key rotation still try existing SK-Ed25519 slots. If your authenticator reproduces the original signature, use `add-key` to add a supported key and verify that it can decrypt the tresor before removing the old slot.
 
 ### Wire Format (v3)
 

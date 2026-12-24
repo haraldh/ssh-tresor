@@ -1,5 +1,21 @@
 # Changelog
 
+## [0.5.0](https://github.com/haraldh/ssh-tresor/compare/ssh-tresor-v0.4.0...ssh-tresor-v0.5.0) (2026-12-24)
+
+
+### Features
+
+* add completions subcommand for shell completions ([e76625d](https://github.com/haraldh/ssh-tresor/commit/e76625d88e34c1d202d9b9984d2467c3ac547993))
+* add trusted publishing workflow for crates.io ([2e1bfa2](https://github.com/haraldh/ssh-tresor/commit/2e1bfa29bd5ad5a60c3e0effd69851a67d455781))
+
+
+### Bug Fixes
+
+* prevent data loss by rejecting SK-Ed25519 for new slots ([06c16e2](https://github.com/haraldh/ssh-tresor/commit/06c16e2a659b0c6a5070c3dcb06669e2e44a5d4b))
+* reject ECDSA keys that cannot round-trip tresor slots ([fe52c8f](https://github.com/haraldh/ssh-tresor/commit/fe52c8f74deb17d210f4e55c5b5af1719710e587))
+* verify each new key slot with a second agent signature ([e3a2405](https://github.com/haraldh/ssh-tresor/commit/e3a2405019c76fa7ed503de7658b3c9a494a4783))
+* verify remaining keys can decrypt before removing a slot ([e825c56](https://github.com/haraldh/ssh-tresor/commit/e825c56a9f797047faffa710f7f35c4066bf8fa1))
+
 ## [0.4.0](https://github.com/haraldh/ssh-tresor/compare/ssh-tresor-v0.3.0...ssh-tresor-v0.4.0) (2026-01-21)
 
 

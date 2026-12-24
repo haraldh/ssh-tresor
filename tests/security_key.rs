@@ -1,0 +1,178 @@
+#![cfg(unix)]
+
+use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
+use ed25519_dalek::{Signer, SigningKey};
+use sha2::{Digest, Sha256};
+use ssh_tresor::{agent::derive_key_from_signature, crypto, Slot, TresorBlob};
+use std::{
+    io::{Read, Write},
+    os::unix::net::UnixListener,
+    process::{Command, Output, Stdio},
+};
+
+const SK: &[u8] = b"sk-ssh-ed25519@openssh.com";
+const ED: &[u8] = b"ssh-ed25519";
+
+fn string(bytes: &[u8]) -> Vec<u8> {
+    [&(bytes.len() as u32).to_be_bytes()[..], bytes].concat()
+}
+
+fn read_string(mut input: impl Read) -> std::io::Result<Vec<u8>> {
+    let mut len = [0; 4];
+    input.read_exact(&mut len)?;
+    let mut bytes = vec![0; u32::from_be_bytes(len) as usize];
+    input.read_exact(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn identity(algorithm: &[u8]) -> Vec<u8> {
+    let mut blob = string(algorithm);
+    blob.extend(string(
+        SigningKey::from_bytes(&[1; 32]).verifying_key().as_bytes(),
+    ));
+    if algorithm == SK {
+        blob.extend(string(b"ssh:"));
+    }
+    blob
+}
+
+fn fingerprint(algorithm: &[u8]) -> String {
+    STANDARD_NO_PAD.encode(Sha256::digest(identity(algorithm)))
+}
+
+// OpenSSH security keys sign the flags and counter as well as the challenge hash.
+fn sk_signature(data: &[u8], counter: u32) -> Vec<u8> {
+    let mut trailer = vec![1];
+    trailer.extend(counter.to_be_bytes());
+    let mut message = Sha256::digest(b"ssh:").to_vec();
+    message.extend(&trailer);
+    message.extend(Sha256::digest(data));
+    let mut signature = SigningKey::from_bytes(&[1; 32])
+        .sign(&message)
+        .to_bytes()
+        .to_vec();
+    signature.extend(trailer);
+    signature
+}
+
+// Serve one CLI invocation, with SK first. None forbids any SK signing request.
+fn run(args: &[&str], input: &[u8], mixed: bool, counter: Option<u32>) -> Output {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("agent");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_ssh-tresor"))
+        .args(args)
+        .env("SSH_AUTH_SOCK", socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let (mut stream, _) = listener.accept().unwrap();
+    let mut signed = false;
+    while let Ok(request) = read_string(&stream) {
+        let response = match request[0] {
+            11 => {
+                let mut reply = vec![12, 0, 0, 0, if mixed { 2 } else { 1 }];
+                for alg in [SK, ED].into_iter().take(reply[4] as usize) {
+                    reply.extend(string(&identity(alg)));
+                    reply.extend(string(b"test"));
+                }
+                reply
+            }
+            13 => {
+                let mut fields = &request[1..];
+                let key = read_string(&mut fields).unwrap();
+                let data = read_string(&mut fields).unwrap();
+                let signature = if key == identity(SK) {
+                    signed = true;
+                    let raw = sk_signature(&data, counter.expect("unexpected SK signing request"));
+                    [string(SK), string(&raw[..64]), raw[64..].to_vec()].concat()
+                } else {
+                    assert_eq!(key, identity(ED));
+                    let raw = SigningKey::from_bytes(&[1; 32]).sign(&data);
+                    [string(ED), string(&raw.to_bytes())].concat()
+                };
+                let mut reply = vec![14];
+                reply.extend(string(&signature));
+                reply
+            }
+            other => panic!("unexpected agent request {other}"),
+        };
+        stream.write_all(&string(&response)).unwrap();
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(signed, counter.is_some(), "{output:?}");
+    output
+}
+
+#[test]
+fn new_slots_skip_security_keys() {
+    let fp = fingerprint(SK);
+    let encrypted = run(&["encrypt"], b"test", true, None);
+    assert!(encrypted.status.success(), "{encrypted:?}");
+    let blob = TresorBlob::from_bytes(&encrypted.stdout).unwrap();
+    assert_eq!(
+        blob.slot_fingerprints(),
+        vec![<[u8; 32]>::from(Sha256::digest(identity(ED)))]
+    );
+    for result in [
+        run(&["encrypt"], b"test", false, None),
+        run(&["encrypt", "-k", &fp], b"test", true, None),
+        run(&["add-key", "-k", &fp], &encrypted.stdout, true, None),
+    ] {
+        assert!(!result.status.success());
+        assert!(result.stdout.is_empty());
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains("SK-ED25519"),
+            "{result:?}"
+        );
+    }
+    let bulk = run(&["add-key", "--all"], &encrypted.stdout, true, None);
+    assert_eq!(bulk.stdout, encrypted.stdout);
+    for args in [&["list-keys"][..], &["list-keys", "--md5"]] {
+        let listing = String::from_utf8(run(args, &[], true, None).stdout).unwrap();
+        let mut lines = listing.lines();
+        assert!(lines
+            .next()
+            .unwrap()
+            .ends_with("SK-ED25519 test [unsupported for encryption]"));
+        assert!(lines.next().unwrap().ends_with(" ED25519 test"));
+    }
+}
+
+#[test]
+fn legacy_security_key_recovery_depends_on_counter() {
+    let challenge = [2; 32];
+    let master = [3; 32];
+    let key = derive_key_from_signature(&sk_signature(&challenge, 0));
+    let slot = Slot {
+        fingerprint: Sha256::digest(identity(SK)).into(),
+        challenge,
+        nonce: [4; 12],
+        encrypted_key: crypto::encrypt_master_key(&key, &[4; 12], &master)
+            .unwrap()
+            .try_into()
+            .unwrap(),
+    };
+    let legacy = TresorBlob {
+        slots: vec![slot],
+        data_nonce: [5; 12],
+        ciphertext: crypto::encrypt(&master, &[5; 12], b"test").unwrap(),
+    }
+    .to_bytes()
+    .unwrap();
+    assert_eq!(run(&["decrypt"], &legacy, false, Some(0)).stdout, b"test");
+    let rotated = run(&["add-key", "-k", &fingerprint(ED)], &legacy, true, Some(0));
+    assert!(rotated.status.success(), "{rotated:?}");
+    assert_eq!(
+        run(&["decrypt"], &rotated.stdout, true, None).stdout,
+        b"test"
+    );
+    for args in [&["decrypt"][..], &["add-key", "--all"]] {
+        let failed = run(args, &legacy, true, Some(1));
+        assert!(!failed.status.success());
+        assert!(failed.stdout.is_empty());
+    }
+}

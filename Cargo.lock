@@ -933,6 +933,7 @@ dependencies = [
  "base64",
  "clap",
  "clap_complete",
+ "ed25519-dalek",
  "hkdf",
  "md5",
  "rand",

@@ -67,8 +67,8 @@ impl AgentKey {
     ///
     /// Slot keys are derived from signatures, and the same challenge must
     /// produce the same signature at encryption and decryption time. Only
-    /// deterministic signature schemes qualify; ECDSA and DSA signatures are
-    /// randomized for every signing request.
+    /// ordinary Ed25519 and RSA qualify. SK-Ed25519 signs an authenticator
+    /// counter that can change even when the challenge stays the same.
     pub fn has_deterministic_signatures(&self) -> bool {
         key_data_has_deterministic_signatures(self.public_key.key_data())
     }
@@ -116,10 +116,7 @@ fn format_key_type(key: &PublicKey) -> String {
 
 /// Whether signatures from this key are deterministic for a fixed key and message
 fn key_data_has_deterministic_signatures(key_data: &KeyData) -> bool {
-    matches!(
-        key_data,
-        KeyData::Ed25519(_) | KeyData::Rsa(_) | KeyData::SkEd25519(_)
-    )
+    matches!(key_data, KeyData::Ed25519(_) | KeyData::Rsa(_))
 }
 
 /// Extract public key and comment from an Identity

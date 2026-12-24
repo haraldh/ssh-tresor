@@ -29,7 +29,7 @@ pub enum Error {
     NoKeysAvailable,
 
     #[error(
-        "Unsupported key type {key_type} ({fingerprint})\nHint: Slot keys are derived from signatures, and {key_type} signatures are randomized. Use an Ed25519 or RSA key instead"
+        "Unsupported key type {key_type} ({fingerprint})\nHint: {key_type} may produce different signatures for the same challenge. Use a standard Ed25519 or RSA key instead"
     )]
     UnsupportedKeyType {
         fingerprint: String,

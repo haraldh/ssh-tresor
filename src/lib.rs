@@ -19,7 +19,7 @@ pub use format::{Slot, TresorBlob};
 ///
 /// # Arguments
 /// * `plaintext` - The data to encrypt
-/// * `fingerprints` - Fingerprint prefixes to select keys. If empty, uses the first available key.
+/// * `fingerprints` - Fingerprint prefixes to select keys. If empty, uses the first supported key.
 ///
 /// # Returns
 /// A `TresorBlob` containing the encrypted data and slots for each key.
@@ -68,7 +68,7 @@ fn encrypt_with_keys(
 
 /// Create a slot for a single key
 fn create_slot(agent: &mut AgentConnection, key: &AgentKey, master_key: &[u8; 32]) -> Result<Slot> {
-    // A slot key derived from a randomized signature cannot be re-derived at
+    // A slot key derived from a changing signature cannot be re-derived at
     // decryption time, so refuse to create the slot
     if !key.has_deterministic_signatures() {
         return Err(key.unsupported_type_error());
@@ -122,8 +122,7 @@ pub fn decrypt(blob: &TresorBlob) -> Result<Vec<u8>> {
     // Try each key in the agent
     for key in &keys {
         if let Some(slot) = blob.find_slot(&key.fingerprint_bytes) {
-            // Remember slots bound to randomized key types so the final error
-            // names the real cause if no key decrypts
+            // Still try legacy slots (e.g. SK-Ed25519 with a fixed counter).
             if !key.has_deterministic_signatures() {
                 unsupported_slot.get_or_insert_with(|| key.unsupported_type_error());
             }
@@ -327,8 +326,7 @@ fn recover_master_key(
 
     for key in &keys {
         if let Some(slot) = blob.find_slot(&key.fingerprint_bytes) {
-            // Remember slots bound to randomized key types so the final error
-            // names the real cause if no key decrypts
+            // Still try legacy slots (e.g. SK-Ed25519 with a fixed counter).
             if !key.has_deterministic_signatures() {
                 unsupported_slot.get_or_insert_with(|| key.unsupported_type_error());
             }

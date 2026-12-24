@@ -52,7 +52,7 @@ Options:
   -h, --help               Print help
 ```
 
-If no `-k` is specified, uses the first available key. Multiple `-k` flags create a multi-key tresor.
+If no `-k` is specified, uses the first supported key. Multiple `-k` flags create a multi-key tresor.
 
 ### decrypt
 
@@ -163,7 +163,7 @@ SHA256:def456... RSA-4096 work-laptop
 ### Security Properties
 
 - **No key material on disk**: Private keys never leave the SSH agent
-- **Deterministic key derivation**: Same challenge + same key = same signature = same AES key. Requires a deterministic signature scheme (Ed25519, RSA); randomized schemes (ECDSA, DSA) are rejected before a slot is written
+- **Deterministic key derivation**: Same challenge + same key = same signature = same AES key. Requires a deterministic signature scheme (Ed25519, RSA); keys without guaranteed repeatability (including SK-Ed25519, ECDSA and DSA) are rejected before a slot is written
 - **Authenticated encryption**: AES-GCM provides confidentiality and integrity
 - **Key binding**: Each slot is bound to a specific SSH key via fingerprint
 - **Master key isolation**: Compromise of one slot key doesn't reveal other slot keys
@@ -174,7 +174,9 @@ When requesting a signature from the agent:
 - For RSA keys: Use `rsa-sha2-256` signature algorithm
 - For Ed25519 keys: Use default `ssh-ed25519`
 
-Randomized signature schemes cannot be used: the same challenge produces a different signature at decryption time, so the slot key cannot be re-derived. `encrypt`, `add-key`, and default key selection reject ECDSA, DSA, and unknown key types with an unsupported-key error instead of creating an undecryptable slot. `add-key --all` skips them. Decryption reports a slot bound to such a key as unsupported rather than "no matching slot".
+New slots support only standard Ed25519 and RSA keys. SK-Ed25519 security keys sign an authenticator counter that can change between requests, so signing the same challenge may produce a different slot key. Explicit selection with `encrypt -k` or `add-key -k` rejects unsupported keys, including SK-Ed25519, ECDSA and DSA. Default encryption and `add-key --all` skip them. Both `list-keys` formats mark them with `[unsupported for encryption]`.
+
+Decryption and key rotation still try existing SK-Ed25519 slots. If your authenticator reproduces the original signature, use `add-key` to add a supported key and verify that it can decrypt the tresor before removing the old slot.
 
 ## Wire Format (v3)
 
@@ -273,7 +275,7 @@ Error: No matching slot found
 Hint: None of the keys in your SSH agent can decrypt this tresor
 
 Error: Unsupported key type ECDSA-256 (SHA256:...)
-Hint: Slot keys are derived from signatures, and ECDSA-256 signatures are randomized. Use an Ed25519 or RSA key instead
+Hint: ECDSA-256 may produce different signatures for the same challenge. Use a standard Ed25519 or RSA key instead
 ```
 
 ## Testing Strategy
@@ -319,7 +321,7 @@ $ ssh-tresor list-keys
 SHA256:uNiVztksCsDhcc0u9e8BujQXVUpKZIDTMczCvj3tD2s ED25519 harald@workstation
 SHA256:2bGQ+FN/wdGvPwRCJdBe8bMPgIQCk0j8Fq1XVfLbLHs RSA-4096 harald@backup
 
-# Encrypt a password (uses first key by default)
+# Encrypt a password (uses first supported key by default)
 $ echo -n "super-secret-password" | ssh-tresor encrypt -a
 -----BEGIN SSH TRESOR-----
 U1NIVkFVTFQCnxqK8mF3vR...

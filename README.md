@@ -2,7 +2,7 @@
 
 Encrypt and decrypt secrets using SSH agent keys.
 
-ssh-tresor derives encryption keys by asking the SSH agent to sign a challenge, then uses the signature as key material for AES-256-GCM encryption. Secrets can only be decrypted when the corresponding SSH key is loaded in an agent—no passphrase prompts required.
+ssh-tresor derives encryption keys by asking the SSH agent to sign a challenge, then uses the signature as key material for AES-256-GCM encryption. Secrets can only be decrypted when the corresponding SSH key is loaded in an agent.
 
 ## Features
 
@@ -14,6 +14,8 @@ ssh-tresor derives encryption keys by asking the SSH agent to sign a challenge, 
 ## Supported keys
 
 New slots support only standard Ed25519 and RSA keys. SK-Ed25519 security keys sign an authenticator counter that can change between requests, so signing the same challenge may produce a different slot key. Explicit selection with `encrypt -k` or `add-key -k` rejects unsupported keys, including SK-Ed25519, ECDSA and DSA. Default encryption and `add-key --all` skip them. Both `list-keys` formats mark them with `[unsupported for encryption]`.
+
+For each new slot, `encrypt` and `add-key` ask the agent to sign the same challenge twice. The second request may trigger another confirmation prompt. ssh-tresor checks that the second signature unlocks the original master key. This checks current agent behavior only and cannot guarantee future recovery. `add-key --all` reports failed additions and saves only verified slots. If every attempted addition fails, the file stays unchanged.
 
 Decryption and key rotation still try existing SK-Ed25519 slots. If your authenticator reproduces the original signature, use `add-key` to add a supported key and verify that it can decrypt the tresor before removing the old slot.
 

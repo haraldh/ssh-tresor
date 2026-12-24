@@ -26,9 +26,15 @@ fn read_string(mut input: impl Read) -> std::io::Result<Vec<u8>> {
 }
 
 fn identity(algorithm: &[u8]) -> Vec<u8> {
+    identity_with_seed(algorithm, 1)
+}
+
+fn identity_with_seed(algorithm: &[u8], seed: u8) -> Vec<u8> {
     let mut blob = string(algorithm);
     blob.extend(string(
-        SigningKey::from_bytes(&[1; 32]).verifying_key().as_bytes(),
+        SigningKey::from_bytes(&[seed; 32])
+            .verifying_key()
+            .as_bytes(),
     ));
     if algorithm == SK {
         blob.extend(string(b"ssh:"));
@@ -65,6 +71,24 @@ fn run(args: &[&str], input: &[u8], mixed: bool, counter: Option<u32>) -> Output
 }
 
 fn run_with_keys(args: &[&str], input: &[u8], keys: &[Vec<u8>], counter: Option<u32>) -> Output {
+    serve(args, input, keys, counter, None)
+}
+
+#[derive(Clone, Copy)]
+enum SecondRequest {
+    Stable,
+    Different,
+    Denied,
+}
+
+fn serve(
+    args: &[&str],
+    input: &[u8],
+    keys: &[Vec<u8>],
+    counter: Option<u32>,
+    second: Option<SecondRequest>,
+) -> Output {
+    let mut challenges = Vec::new();
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("agent");
     let listener = UnixListener::bind(&socket).unwrap();
@@ -99,9 +123,21 @@ fn run_with_keys(args: &[&str], input: &[u8], keys: &[Vec<u8>], counter: Option<
                     signed = true;
                     let raw = sk_signature(&data, counter.expect("unexpected SK signing request"));
                     [string(SK), string(&raw[..64]), raw[64..].to_vec()].concat()
+                } else if key == identity_with_seed(ED, 3) {
+                    let raw = SigningKey::from_bytes(&[3; 32]).sign(&data);
+                    [string(ED), string(&raw.to_bytes())].concat()
                 } else {
                     assert_eq!(key, identity(ED));
-                    let raw = SigningKey::from_bytes(&[1; 32]).sign(&data);
+                    challenges.push(data.clone());
+                    let seed = match (challenges.len(), second) {
+                        (2, Some(SecondRequest::Denied)) => {
+                            stream.write_all(&string(&[5])).unwrap();
+                            continue;
+                        }
+                        (2, Some(SecondRequest::Different)) => 2,
+                        _ => 1,
+                    };
+                    let raw = SigningKey::from_bytes(&[seed; 32]).sign(&data);
                     [string(ED), string(&raw.to_bytes())].concat()
                 };
                 let mut reply = vec![14];
@@ -113,6 +149,10 @@ fn run_with_keys(args: &[&str], input: &[u8], keys: &[Vec<u8>], counter: Option<
         stream.write_all(&string(&response)).unwrap();
     }
     let output = child.wait_with_output().unwrap();
+    if second.is_some() {
+        assert_eq!(challenges.len(), 2, "{output:?}");
+        assert_eq!(challenges[0], challenges[1]);
+    }
     assert_eq!(signed, counter.is_some(), "{output:?}");
     output
 }
@@ -179,8 +219,7 @@ fn new_slots_skip_security_keys() {
     }
 }
 
-#[test]
-fn legacy_security_key_recovery_depends_on_counter() {
+fn legacy_blob() -> Vec<u8> {
     let challenge = [2; 32];
     let master = [3; 32];
     let key = derive_key_from_signature(&sk_signature(&challenge, 0));
@@ -193,13 +232,18 @@ fn legacy_security_key_recovery_depends_on_counter() {
             .try_into()
             .unwrap(),
     };
-    let legacy = TresorBlob {
+    TresorBlob {
         slots: vec![slot],
         data_nonce: [5; 12],
         ciphertext: crypto::encrypt(&master, &[5; 12], b"test").unwrap(),
     }
     .to_bytes()
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn legacy_security_key_recovery_depends_on_counter() {
+    let legacy = legacy_blob();
     assert_eq!(run(&["decrypt"], &legacy, false, Some(0)).stdout, b"test");
     let rotated = run(&["add-key", "-k", &fingerprint(ED)], &legacy, true, Some(0));
     assert!(rotated.status.success(), "{rotated:?}");
@@ -212,4 +256,73 @@ fn legacy_security_key_recovery_depends_on_counter() {
         assert!(!failed.status.success());
         assert!(failed.stdout.is_empty());
     }
+}
+
+#[test]
+fn verify_new_slots_before_output() {
+    let keys = [identity(SK), identity(ED)];
+    let encrypt = |second| serve(&["encrypt"], b"test", &keys, None, Some(second));
+    let stable = encrypt(SecondRequest::Stable);
+    assert!(stable.status.success(), "{stable:?}");
+    assert_eq!(
+        run(&["decrypt"], &stable.stdout, true, None).stdout,
+        b"test"
+    );
+
+    let legacy = legacy_blob();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("vault");
+    std::fs::write(&path, &legacy).unwrap();
+    for second in [SecondRequest::Different, SecondRequest::Denied] {
+        for failed in [
+            encrypt(second),
+            serve(
+                &[
+                    "add-key",
+                    "-i",
+                    "-k",
+                    &fingerprint(ED),
+                    path.to_str().unwrap(),
+                ],
+                &[],
+                &keys,
+                Some(0),
+                Some(second),
+            ),
+            serve(&["add-key", "--all"], &legacy, &keys, Some(0), Some(second)),
+        ] {
+            assert!(!failed.status.success(), "{failed:?}");
+            assert!(failed.stdout.is_empty());
+            assert!(
+                String::from_utf8_lossy(&failed.stderr).contains("Slot verification failed"),
+                "{failed:?}"
+            );
+        }
+        assert_eq!(std::fs::read(&path).unwrap(), legacy);
+    }
+}
+
+#[test]
+fn bulk_counts_only_verified_slots() {
+    let keys = [identity(SK), identity(ED), identity_with_seed(ED, 3)];
+    let output = serve(
+        &["add-key", "--all"],
+        &legacy_blob(),
+        &keys,
+        Some(0),
+        Some(SecondRequest::Different),
+    );
+    assert!(output.status.success(), "{output:?}");
+    let log = String::from_utf8_lossy(&output.stderr);
+    assert!(log.contains("Slot verification failed"));
+    assert!(log.contains("Added 1 key(s)"));
+    let blob = TresorBlob::from_bytes(&output.stdout).unwrap();
+    assert_eq!(
+        blob.slot_fingerprints(),
+        [0, 2].map(|i| <[u8; 32]>::from(Sha256::digest(&keys[i])))
+    );
+    assert_eq!(
+        run_with_keys(&["decrypt"], &output.stdout, &keys[2..], None).stdout,
+        b"test"
+    );
 }

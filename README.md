@@ -2,15 +2,17 @@
 
 Encrypt and decrypt secrets using SSH agent keys.
 
-ssh-tresor derives encryption keys by asking the SSH agent to sign a challenge, then uses the signature as key material for AES-256-GCM encryption. Treat the signature like a secret. Anyone with the file and the matching signature can recover the data without further agent access. Use a trusted agent and protect access to its socket.
+ssh-tresor encrypts secrets with a random AES-256-GCM master key. It uses SSH agent signatures to derive the keys that wrap that master key. **Both encryption and decryption with ssh-tresor require signing access.** A public key alone is insufficient.
+
+Treat the signature like a secret. Anyone with the file and the matching signature can recover the data without further agent access. Use a trusted agent and protect access to its socket.
 
 **Independent review pending.** See the [v3 threat model](ssh-vault-spec.md#security-model) and [review status](REVIEW.md).
 
 ## Features
 
-- **No key material on disk** – private keys never leave the SSH agent
+- **Agent-based signing** – ssh-tresor requests signatures without reading your SSH private key
 - **Multi-key support** – encrypt for multiple SSH keys (LUKS-style slots)
-- **Works over SSH** – seamless with agent forwarding (`ssh -A`)
+- **Agent forwarding** – use only on hosts you trust with your secrets (see [Threat model](#threat-model))
 - **Armored output** – optional base64 format with headers
 
 ## Supported keys
@@ -59,6 +61,14 @@ Or add to your flake:
   };
 }
 ```
+
+## Threat model
+
+- **Offline file disclosure.** A copy of the tresor alone does not reveal the plaintext. It does contain each slot’s challenge and SSH key fingerprint.
+- **Local socket access.** A process with the file and access to your agent socket (`SSH_AUTH_SOCK`) can ask the agent to sign a stored challenge. If the agent permits the request with the matching identity, the process can derive the wrapping key and decrypt the file without obtaining the SSH private key. Private key storage and confirmation prompts depend on your agent and its configuration.
+- **Forwarded agents.** With `ssh -A`, processes that can use the forwarded socket on the remote host can make the same requests. A compromised host can retain signatures, keys or plaintext. Disconnecting cannot revoke material already obtained. See [OpenSSH’s forwarding warning](https://man.openbsd.org/ssh.1#A).
+
+For isolation, use a dedicated SSH identity in a separate agent and point `SSH_AUTH_SOCK` at its socket when running ssh-tresor. Keep that socket local. Loading the dedicated identity into an agent you forward still exposes it to signing requests that the agent permits.
 
 ## Usage
 

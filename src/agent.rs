@@ -62,6 +62,24 @@ impl AgentKey {
     pub fn is_security_key(&self) -> bool {
         self.key_type.starts_with("SK-")
     }
+
+    /// Check if this key type produces deterministic signatures
+    ///
+    /// Slot keys are derived from signatures, and the same challenge must
+    /// produce the same signature at encryption and decryption time. Only
+    /// deterministic signature schemes qualify; ECDSA and DSA signatures are
+    /// randomized for every signing request.
+    pub fn has_deterministic_signatures(&self) -> bool {
+        key_data_has_deterministic_signatures(self.public_key.key_data())
+    }
+
+    /// Build the error returned when this key cannot be used for a slot
+    pub(crate) fn unsupported_type_error(&self) -> Error {
+        Error::UnsupportedKeyType {
+            fingerprint: self.fingerprint_str.clone(),
+            key_type: self.key_type.clone(),
+        }
+    }
 }
 
 impl fmt::Display for AgentKey {
@@ -94,6 +112,14 @@ fn format_key_type(key: &PublicKey) -> String {
         KeyData::SkEcdsaSha2NistP256(_) => "SK-ECDSA-256".to_string(),
         _ => "UNKNOWN".to_string(),
     }
+}
+
+/// Whether signatures from this key are deterministic for a fixed key and message
+fn key_data_has_deterministic_signatures(key_data: &KeyData) -> bool {
+    matches!(
+        key_data,
+        KeyData::Ed25519(_) | KeyData::Rsa(_) | KeyData::SkEd25519(_)
+    )
 }
 
 /// Extract public key and comment from an Identity
@@ -185,6 +211,20 @@ impl AgentConnection {
         keys.into_iter().next().ok_or(Error::NoKeysAvailable)
     }
 
+    /// Get the first available key that can derive slot keys
+    pub fn first_supported_key(&mut self) -> Result<AgentKey> {
+        let keys = self.list_keys()?;
+
+        let first_key = match keys.first() {
+            Some(key) => key.clone(),
+            None => return Err(Error::NoKeysAvailable),
+        };
+
+        keys.into_iter()
+            .find(|k| k.has_deterministic_signatures())
+            .ok_or_else(|| first_key.unsupported_type_error())
+    }
+
     /// Request the agent to sign data with the specified key
     pub fn sign(&mut self, key: &AgentKey, data: &[u8]) -> Result<Vec<u8>> {
         // Sign using the public key directly - the library will find the matching identity
@@ -229,4 +269,30 @@ pub fn format_md5_fingerprint(key: &PublicKey) -> String {
         .map(|b| format!("{:02x}", b))
         .collect::<Vec<_>>()
         .join(":")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const ED25519_PUB: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIGlimfwrcwFWeyIFgmPDzoU65CGWbvYfPcsTKmUQJ6cr test";
+    const ECDSA_PUB: &str = "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBHYRidUFVYPSTvLPuS41cOpsNh0v9WZS1UClg32905/ZFzXEtdJFX4A7/MbsBzTQxu4Z8DzVcsnIv8SxrCHEKaE= test";
+    const RSA_PUB: &str = "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABAAABAQCWLyFHJ8zlNwjADIoAB7eiEkVaGvGRgSYsmALRcv6e4RWjebcuarfKfLa8w6/mRsF/0LDv0bAb6jBKQY3n6Btjr9X4mN3ys8NZgVDNOrg2ppxBmgstE8zxyRkm4z/L70LY2J9ECRKwHjjuWLg3TqhwmkNdcd4Zpn3cfKCi4iwSirIfPvBcprHhvYPau5lel4wF2yOypSpnkwz4tpX8YgTim0Pi6dOOBR3V/c7XIbdMIU7M0yPOW+z5qoXeD6V14JPbadeJQTmXKz1+4gDjVsn8k0ygmVafBFXlS25JRDKdF+XPWDXU1w6U2AxyGTQZvkggW+HBrQx692m8o4+KJsBd test";
+
+    fn agent_key(openssh: &str) -> AgentKey {
+        let public_key = PublicKey::from_openssh(openssh).expect("test key parses");
+        AgentKey::from_public_key(public_key, "test".to_string())
+    }
+
+    #[test]
+    fn test_ed25519_and_rsa_have_deterministic_signatures() {
+        assert!(agent_key(ED25519_PUB).has_deterministic_signatures());
+        assert!(agent_key(RSA_PUB).has_deterministic_signatures());
+    }
+
+    #[test]
+    fn test_ecdsa_does_not_have_deterministic_signatures() {
+        assert!(!agent_key(ECDSA_PUB).has_deterministic_signatures());
+    }
 }

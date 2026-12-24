@@ -138,7 +138,7 @@ SHA256:def456... RSA-4096 work-laptop
 ### Encryption Process (Multi-Key)
 
 1. Connect to SSH agent via `SSH_AUTH_SOCK` environment variable
-2. Select keys by fingerprint, or use first available key
+2. Select keys by fingerprint, or use the first key with deterministic signatures
 3. Generate 32 random bytes as **master key**
 4. For each selected SSH key:
    a. Generate 32 random bytes as challenge
@@ -163,7 +163,7 @@ SHA256:def456... RSA-4096 work-laptop
 ### Security Properties
 
 - **No key material on disk**: Private keys never leave the SSH agent
-- **Deterministic key derivation**: Same challenge + same key = same signature = same AES key
+- **Deterministic key derivation**: Same challenge + same key = same signature = same AES key. Requires a deterministic signature scheme (Ed25519, RSA); randomized schemes (ECDSA, DSA) are rejected before a slot is written
 - **Authenticated encryption**: AES-GCM provides confidentiality and integrity
 - **Key binding**: Each slot is bound to a specific SSH key via fingerprint
 - **Master key isolation**: Compromise of one slot key doesn't reveal other slot keys
@@ -173,7 +173,8 @@ SHA256:def456... RSA-4096 work-laptop
 When requesting a signature from the agent:
 - For RSA keys: Use `rsa-sha2-256` signature algorithm
 - For Ed25519 keys: Use default `ssh-ed25519`
-- For ECDSA keys: Use appropriate `ecdsa-sha2-*` variant
+
+Randomized signature schemes cannot be used: the same challenge produces a different signature at decryption time, so the slot key cannot be re-derived. `encrypt`, `add-key`, and default key selection reject ECDSA, DSA, and unknown key types with an unsupported-key error instead of creating an undecryptable slot. `add-key --all` skips them. Decryption reports a slot bound to such a key as unsupported rather than "no matching slot".
 
 ## Wire Format (v3)
 
@@ -270,6 +271,9 @@ Hint: Is SSH_AUTH_SOCK set? Try running: eval $(ssh-agent) && ssh-add
 
 Error: No matching slot found
 Hint: None of the keys in your SSH agent can decrypt this tresor
+
+Error: Unsupported key type ECDSA-256 (SHA256:...)
+Hint: Slot keys are derived from signatures, and ECDSA-256 signatures are randomized. Use an Ed25519 or RSA key instead
 ```
 
 ## Testing Strategy
@@ -296,7 +300,7 @@ Hint: None of the keys in your SSH agent can decrypt this tresor
 ### Manual Testing
 - Verify interop with OpenSSH agent
 - Verify interop with gpg-agent in SSH mode
-- Test with RSA, Ed25519, and ECDSA keys
+- Test with RSA and Ed25519 keys; verify ECDSA keys are rejected
 - Test over SSH with agent forwarding
 
 ## Future Considerations

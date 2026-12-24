@@ -28,7 +28,7 @@ pub fn encrypt(plaintext: &[u8], fingerprints: &[&str]) -> Result<TresorBlob> {
 
     // Collect keys to use
     let keys: Vec<AgentKey> = if fingerprints.is_empty() {
-        vec![agent.first_key()?]
+        vec![agent.first_supported_key()?]
     } else {
         fingerprints
             .iter()
@@ -68,6 +68,12 @@ fn encrypt_with_keys(
 
 /// Create a slot for a single key
 fn create_slot(agent: &mut AgentConnection, key: &AgentKey, master_key: &[u8; 32]) -> Result<Slot> {
+    // A slot key derived from a randomized signature cannot be re-derived at
+    // decryption time, so refuse to create the slot
+    if !key.has_deterministic_signatures() {
+        return Err(key.unsupported_type_error());
+    }
+
     // Generate random challenge
     let challenge = crypto::generate_challenge();
 
@@ -111,14 +117,26 @@ pub fn decrypt(blob: &TresorBlob) -> Result<Vec<u8>> {
     // Sort keys so security keys (SK-*) are tried last, as they may require user presence
     keys.sort_by_key(|k| k.is_security_key());
 
+    let mut unsupported_slot = None;
+
     // Try each key in the agent
     for key in &keys {
         if let Some(slot) = blob.find_slot(&key.fingerprint_bytes) {
+            // Remember slots bound to randomized key types so the final error
+            // names the real cause if no key decrypts
+            if !key.has_deterministic_signatures() {
+                unsupported_slot.get_or_insert_with(|| key.unsupported_type_error());
+            }
+
             match decrypt_with_slot(&mut agent, key, slot, blob) {
                 Ok(plaintext) => return Ok(plaintext),
                 Err(_) => continue, // Try next key
             }
         }
+    }
+
+    if let Some(error) = unsupported_slot {
+        return Err(error);
     }
 
     Err(Error::NoMatchingSlot)
@@ -305,9 +323,16 @@ fn recover_master_key(
     blob: &TresorBlob,
 ) -> Result<Zeroizing<[u8; 32]>> {
     let keys = agent.list_keys()?;
+    let mut unsupported_slot = None;
 
     for key in &keys {
         if let Some(slot) = blob.find_slot(&key.fingerprint_bytes) {
+            // Remember slots bound to randomized key types so the final error
+            // names the real cause if no key decrypts
+            if !key.has_deterministic_signatures() {
+                unsupported_slot.get_or_insert_with(|| key.unsupported_type_error());
+            }
+
             // Request agent to sign the stored challenge
             let signature = agent.sign(key, &slot.challenge)?;
 
@@ -321,6 +346,10 @@ fn recover_master_key(
                 return Ok(master_key);
             }
         }
+    }
+
+    if let Some(error) = unsupported_slot {
+        return Err(error);
     }
 
     Err(Error::NoMatchingSlot)

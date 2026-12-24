@@ -101,7 +101,7 @@ Options:
   -h, --help               Print help
 ```
 
-Cannot remove the last key from a tresor.
+Removal requires successful decryption of the tresor with a remaining key in the SSH agent. If verification fails, the input file remains unchanged in in-place mode.
 
 ### list-slots
 

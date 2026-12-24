@@ -92,12 +92,26 @@ fn create_slot(agent: &mut AgentConnection, key: &AgentKey, master_key: &[u8; 32
     let mut encrypted_key = [0u8; format::ENCRYPTED_KEY_SIZE];
     encrypted_key.copy_from_slice(&encrypted);
 
-    Ok(Slot {
+    let slot = Slot {
         fingerprint: key.fingerprint_bytes,
         challenge,
         nonce,
         encrypted_key,
-    })
+    };
+
+    let recovered = unlock_slot(agent, key, &slot).map_err(|err| {
+        Error::EncryptionFailed(format!(
+            "Slot verification failed for {} on the second signing request: {err}",
+            key.fingerprint_str
+        ))
+    })?;
+    if &*recovered != master_key {
+        return Err(Error::EncryptionFailed(format!(
+            "Slot verification failed for {}: recovered a different master key",
+            key.fingerprint_str
+        )));
+    }
+    Ok(slot)
 }
 
 /// Decrypt a tresor blob using the SSH agent
@@ -141,6 +155,16 @@ pub fn decrypt(blob: &TresorBlob) -> Result<Vec<u8>> {
     Err(Error::NoMatchingSlot)
 }
 
+fn unlock_slot(
+    agent: &mut AgentConnection,
+    key: &AgentKey,
+    slot: &Slot,
+) -> Result<Zeroizing<[u8; 32]>> {
+    let signature = agent.sign(key, &slot.challenge)?;
+    let slot_key = agent::derive_key_from_signature(&signature);
+    crypto::decrypt_master_key(&slot_key, &slot.nonce, &slot.encrypted_key)
+}
+
 /// Decrypt using a specific slot
 fn decrypt_with_slot(
     agent: &mut AgentConnection,
@@ -148,15 +172,7 @@ fn decrypt_with_slot(
     slot: &Slot,
     blob: &TresorBlob,
 ) -> Result<Vec<u8>> {
-    // Request agent to sign the stored challenge
-    let signature = agent.sign(key, &slot.challenge)?;
-
-    // Derive slot key from signature (zeroized on drop)
-    let slot_key = agent::derive_key_from_signature(&signature);
-
-    // Decrypt the master key (zeroized on drop)
-    let master_key = crypto::decrypt_master_key(&slot_key, &slot.nonce, &slot.encrypted_key)?;
-
+    let master_key = unlock_slot(agent, key, slot)?;
     // Decrypt the data with the master key
     crypto::decrypt(&master_key, &blob.data_nonce, &blob.ciphertext)
 }
@@ -201,7 +217,7 @@ pub fn add_key(blob: &TresorBlob, new_fingerprint: &str) -> Result<TresorBlob> {
 
 /// Add all available keys from the agent to an existing tresor
 ///
-/// Skips keys that already exist in the tresor or that cause errors when signing.
+/// Skips existing and unsupported keys. Returns an error if all attempted additions fail.
 ///
 /// # Arguments
 /// * `blob` - The existing tresor blob
@@ -219,10 +235,11 @@ pub fn add_all_keys(blob: &TresorBlob) -> Result<(TresorBlob, usize)> {
 
     let mut new_slots = blob.slots.clone();
     let mut added = 0;
+    let mut failure = None;
 
     for key in &keys {
         // Skip if key already exists
-        if blob.find_slot(&key.fingerprint_bytes).is_some() {
+        if !key.has_deterministic_signatures() || blob.find_slot(&key.fingerprint_bytes).is_some() {
             continue;
         }
 
@@ -232,10 +249,16 @@ pub fn add_all_keys(blob: &TresorBlob) -> Result<(TresorBlob, usize)> {
                 new_slots.push(slot);
                 added += 1;
             }
-            Err(_) => {
-                // Skip keys that fail (e.g., signing error)
-                continue;
+            Err(err) => {
+                eprintln!("Skipping {}: {err}", key.fingerprint_str);
+                failure = Some(err);
             }
+        }
+    }
+
+    if added == 0 {
+        if let Some(err) = failure {
+            return Err(err);
         }
     }
 
@@ -331,17 +354,10 @@ fn recover_master_key(
                 unsupported_slot.get_or_insert_with(|| key.unsupported_type_error());
             }
 
-            // Request agent to sign the stored challenge
-            let signature = agent.sign(key, &slot.challenge)?;
-
-            // Derive slot key from signature (zeroized on drop)
-            let slot_key = agent::derive_key_from_signature(&signature);
-
-            // Try to decrypt the master key
-            if let Ok(master_key) =
-                crypto::decrypt_master_key(&slot_key, &slot.nonce, &slot.encrypted_key)
-            {
-                return Ok(master_key);
+            match unlock_slot(agent, key, slot) {
+                Ok(master_key) => return Ok(master_key),
+                Err(Error::DecryptionFailed(_)) => continue,
+                Err(err) => return Err(err),
             }
         }
     }

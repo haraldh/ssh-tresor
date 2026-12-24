@@ -96,6 +96,10 @@ ssh-tresor completions zsh > ~/.zfunc/_ssh-tresor
 ssh-tresor completions fish > ~/.config/fish/completions/ssh-tresor.fish
 ```
 
+## Recovery and SSH key rotation
+
+Before retiring a login key, [practice adding a recovery slot and rotating keys](RECOVERY.md). Verify each remaining key alone and check older backups before discarding the old key.
+
 ## Use Cases
 
 Store encrypted credentials in config files, decrypted automatically when your SSH key is available:
